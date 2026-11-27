@@ -204,6 +204,8 @@ class PlayerEvidence:
     crowd_sit: int = 0
     experts_ahead: int | None = None  # FantasyPros experts ranking him ahead of the other player
     experts_total: int | None = None  # experts who ranked both
+    ecr: float | None = None  # FantasyPros average expert rank within the position (None: unranked)
+    pos_rank: str | None = None  # e.g. "WR24"
 
     @property
     def crowd_net(self) -> int:
@@ -219,6 +221,19 @@ class EvidencePacket:
     players: list[PlayerEvidence]
     baseline_pick: str
     baseline_margin: float
+    # How code broke a tie in the projections (better FantasyPros rank, else the experts head to
+    # head), e.g. "Jaylen Waddle has the better FantasyPros rank (WR24 vs WR27)"; None: no tie, or
+    # nothing to break it with (then the AI may pick either).
+    baseline_tiebreak: str | None = None
+
+    @property
+    def tie_open(self) -> bool:
+        """Whether the projections tie and code couldn't break the tie, so either pick is fine.
+
+        A gap that rounds to 0.0 pts isn't a tie: one player still leads.
+        """
+        tied = len(baseline.leaders([p.score for p in self.players])) > 1
+        return self.baseline_margin == 0 and tied and self.baseline_tiebreak is None
 
     @property
     def items(self) -> list[EvidenceItem]:
@@ -259,7 +274,10 @@ class EvidencePacket:
         prefix = f"Baseline ({baseline.DESCRIPTION})"
         if len(leaders) > 1:
             tied = " and ".join(names[s.player_id] for s in leaders)
-            return f"{prefix} has {tied} tied at {leaders[0].points:.1f} pts"
+            verdict = f"{prefix} has {tied} tied at {leaders[0].points:.1f} pts"
+            if self.baseline_tiebreak:
+                verdict += f"; tie broken for {names[self.baseline_pick]}: {self.baseline_tiebreak}"
+            return verdict
         return f"{prefix} favors {names[self.baseline_pick]} by {self.baseline_margin:.1f} pts"
 
     def to_json(self) -> str:
@@ -286,11 +304,13 @@ class EvidencePacket:
                 crowd_sit=p.get("crowd_sit", 0),
                 experts_ahead=p.get("experts_ahead"),
                 experts_total=p.get("experts_total"),
+                ecr=p.get("ecr"),
+                pos_rank=p.get("pos_rank"),
             )
             for p in data["players"]
         ]
         question = Question(q["season"], q["week"], q["scoring"], datetime.fromisoformat(q["as_of"]))
-        return cls(question, players, data["baseline_pick"], data["baseline_margin"])
+        return cls(question, players, data["baseline_pick"], data["baseline_margin"], data.get("baseline_tiebreak"))
 
     def to_text(self) -> str:
         q = self.question
@@ -522,6 +542,18 @@ def defense_rank(db: Database, position: str, opponent: str, q: Question) -> Def
     return DefenseRank(opponent, per_game[opponent], rank, len(per_game), int(rows[opponent]["games"]))
 
 
+def this_week_since(db: Database, team: str | None, q: Question) -> str:
+    """When this week's news starts for the team: after its previous game ended (within NEWS_LOOKBACK).
+
+    A status only counts for this week if it came after the team's previous game, so last week's
+    "ruled out" or an in-game "won't return" doesn't carry over.
+    """
+    since = utc_iso(q.as_of - NEWS_LOOKBACK)
+    last_game = db.team_last_game(q.season, team, q.week) if team else None
+    last_game_over = game_over_by(last_game) if last_game else None
+    return max(since, utc_iso(last_game_over)) if last_game_over else since
+
+
 def load_context(db: Database, player_id: str, q: Question) -> PlayerContext:
     player = db.player(player_id)
     if player is None:
@@ -547,11 +579,7 @@ def load_context(db: Database, player_id: str, q: Question) -> PlayerContext:
     since, until = utc_iso(q.as_of - NEWS_LOOKBACK), utc_iso(q.as_of)
     asked_on = utc_day(q.as_of)  # rankings and projections archived on or before the day asked
     news = db.news_for_player(player_id, since, until, NEWS_PER_PLAYER)
-    # A status only counts for this week if it came after the team's previous game ended, so
-    # last week's "ruled out" or an in-game "won't return" doesn't carry over.
-    last_game = db.team_last_game(q.season, team, q.week) if team else None
-    last_game_over = game_over_by(last_game) if last_game else None
-    status_since = max(since, utc_iso(last_game_over)) if last_game_over else since
+    status_since = this_week_since(db, team, q)
     news_status = db.latest_news_status(player_id, status_since, until)
     crowd = db.crowd_votes(player_id, status_since, until)  # this week's threads, not last week's
     game = db.team_game(q.season, q.week, team) if team else None
@@ -859,6 +887,8 @@ def build_packet(
             game_started=start is not None and start <= q.as_of,
             crowd_start=ctx.crowd_starts,
             crowd_sit=len(ctx.crowd) - ctx.crowd_starts,
+            ecr=ctx.ranking["ecr"] if ctx.ranking else None,
+            pos_rank=ctx.ranking["pos_rank"] if ctx.ranking else None,
         )
         for build in ITEM_BUILDERS:
             for fact in build(ctx, q):
@@ -869,7 +899,38 @@ def build_packet(
     if len(players) == 2:
         n = add_expert_split(db, players, q, n)
     winner, margin = baseline.pick([p.score for p in players])
-    return EvidencePacket(q, players, winner, margin)
+    tiebreak = None
+    if margin == 0 and (broken := break_tie(players)):
+        winner, tiebreak = broken
+    return EvidencePacket(q, players, winner, margin, tiebreak)
+
+
+def break_tie(players: list[PlayerEvidence]) -> tuple[str, str] | None:
+    """The winner of a tie in the baseline projections, and why; None if nothing breaks it.
+
+    First the better FantasyPros rank (same position only: ranks are per position), then the
+    FantasyPros experts head to head. Done in code because the AI's own tie-breaks (on usage)
+    were right 4 of 11 times through week 11.
+    """
+    top = max(p.score.points for p in players)
+    tied = [p for p in players if p.score.points == top]
+    if len(tied) < 2:
+        return None
+    ranked = [p for p in tied if p.ecr is not None]
+    if len(ranked) == len(tied) and len({p.position for p in tied}) == 1:
+        best = min(cast(float, p.ecr) for p in ranked)
+        leaders = [p for p in ranked if p.ecr == best]
+        if len(leaders) == 1:
+            winner = leaders[0]
+            others = " and ".join(p.pos_rank or "unranked" for p in tied if p is not winner)
+            return winner.player_id, f"{winner.name} has the better FantasyPros rank ({winner.pos_rank} vs {others})"
+    if len(players) == 2 and all(p.experts_ahead is not None for p in players):
+        a, b = sorted(players, key=lambda p: p.experts_ahead or 0, reverse=True)
+        if a.experts_ahead != b.experts_ahead and a in tied:
+            return a.player_id, (
+                f"more FantasyPros experts rank {a.name} ahead ({a.experts_ahead} of {a.experts_total})"
+            )
+    return None
 
 
 def add_expert_split(db: Database, players: list[PlayerEvidence], q: Question, n: int) -> int:

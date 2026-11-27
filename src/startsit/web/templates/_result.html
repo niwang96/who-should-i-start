@@ -41,8 +41,10 @@
         consensus, and every reason was checked against that evidence before you saw it.</p>
       <p><strong>Confidence</strong> is how clear-cut the choice is. <strong>High:</strong> one player is
         clearly better, or the other may not play. <strong>Medium:</strong> a clear lean.
-        <strong>Low:</strong> a close call; either choice is reasonable. A player listed questionable or
-        doubtful is never rated High.</p>
+        <strong>Low:</strong> a close call; either choice is reasonable. The AI can't rate a pick higher
+        than the gap between the two projections allows: High needs {{ "%g"|format(high_margin) }}+ points,
+        Medium {{ "%g"|format(medium_margin) }}+. A pick against the expert consensus is at most Medium,
+        and a player listed questionable or doubtful is never rated High.</p>
       {% endif %}
     </details>
   </div>
