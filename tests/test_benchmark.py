@@ -2,7 +2,7 @@ import re
 from datetime import UTC, datetime
 
 import pytest
-from test_evidence import game, player, ranking
+from test_evidence import game, news_fact, player, ranking
 
 from startsit import benchmark
 from startsit.evaluate import BACKFILL, BENCHMARK
@@ -84,6 +84,41 @@ def test_matchups_pair_rank_neighbors_whose_games_have_not_started(week8):
         ("W1", "W0", "half"),  # the order alternates
         ("W2", "W3", "std"),  # W4 and W5 played Thursday
     ]
+
+
+def test_players_with_definite_news_this_week_get_a_matchup_with_their_closest_neighbor(week8):
+    week8.upsert(
+        "news_facts",
+        [
+            news_fact("R0", "2026-10-30T12:00:00+00:00", "Named the lead back.", 1, event="role_change"),
+            news_fact("R3", "2026-10-30T12:00:00+00:00", "Activated.", 2, event="return", game_status="active"),
+            news_fact("R3", "2026-10-31T12:00:00+00:00", "Ruled out.", 3, game_status="out"),  # no dilemma
+            news_fact("W2", "2026-10-31T12:00:00+00:00", "Limited.", 4, event="practice"),  # not definite
+        ],
+    )
+    assert benchmark.matchups(week8, 2026, 8, SUNDAY_MORNING) == [
+        ("R1", "R2", "ppr"),
+        ("W1", "W0", "half"),  # W0 is a teammate of R0 (PHI): already paired as neighbors
+        ("W2", "W3", "std"),
+        ("R1", "R0", "ppr"),  # R0's news
+    ]
+
+
+def test_news_matchups_count_only_this_weeks_news_and_stop_at_news_pairs(week8, monkeypatch):
+    week8.upsert("games", [game(7, "DAL", "PHI", gameday="2026-10-26", gametime="20:15")])  # Monday night
+    week8.upsert(
+        "news_facts",
+        [
+            news_fact("R0", "2026-10-26T23:00:00+00:00", "Takes over.", 1, event="role_change"),  # during week 7
+            news_fact("R1", "2026-10-30T12:00:00+00:00", "Activated.", 2, event="return", game_status="active"),
+            news_fact("R3", "2026-10-30T12:00:00+00:00", "Starter.", 3, event="role_change"),  # W3 (MIA): dup
+        ],
+    )
+    assert benchmark.matchups(week8, 2026, 8, SUNDAY_MORNING)[3:] == [("R0", "R1", "ppr"), ("R3", "R2", "half")]
+    monkeypatch.setattr(benchmark, "NEWS_PAIRS", 1)
+    assert benchmark.matchups(week8, 2026, 8, SUNDAY_MORNING)[3:] == [("R0", "R1", "ppr")]  # the better ranked
+    monkeypatch.setattr(benchmark, "NEWS_PAIRS", 0)
+    assert len(benchmark.matchups(week8, 2026, 8, SUNDAY_MORNING)) == 3
 
 
 def test_run_asks_the_ai_and_logs_benchmark_recommendations(week8):
@@ -170,7 +205,7 @@ def test_a_set_stops_when_the_ai_does_not_answer_and_resumes_later(week8):
     run = dict(clock=lambda: SUNDAY_MORNING, sleep=lambda s: None)
     assert benchmark.run(week8, llm, 2026, 8, **run) == 1  # the busy answer isn't logged as the AI's
     assert not benchmark.done(week8, 2026, 8) and benchmark.due(week8, 2026, 8, SUNDAY_MORNING)
-    assert benchmark.calls_needed(week8, 2026, 8) == sum(benchmark.PAIRS.values()) - 1
+    assert benchmark.calls_needed(week8, 2026, 8) == benchmark.max_matchups() - 1
     assert benchmark.run(week8, llm, 2026, 8, **run) == 2  # resumes with the matchups not yet asked
     assert benchmark.done(week8, 2026, 8)
     rows = week8.query("SELECT source FROM recommendations")
@@ -198,4 +233,4 @@ def test_the_daily_budgets_fit_geminis_free_tier_and_a_whole_benchmark_set():
     from startsit.llm import DAILY_BUDGETS, GEMINI_DAILY_REQUESTS
 
     assert sum(DAILY_BUDGETS.values()) <= GEMINI_DAILY_REQUESTS - 5  # headroom for count-then-call overshoot
-    assert DAILY_BUDGETS["benchmark"] >= sum(benchmark.PAIRS.values())
+    assert DAILY_BUDGETS["benchmark"] >= benchmark.max_matchups()

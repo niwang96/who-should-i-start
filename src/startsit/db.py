@@ -694,6 +694,17 @@ class Database:
             (team, since, until),
         )
 
+    def definite_news(self, since: str, until: str) -> list[dict[str, Any]]:
+        """News facts in [since, until] that can justify going against the projection: role changes and
+        players activated (game status active). Each with the player's current team, newest first."""
+        return self.query(
+            "SELECT f.player_id, f.event, f.game_status, f.published_at, p.team FROM news_facts f "
+            "JOIN players p ON p.player_id = f.player_id "
+            "WHERE (f.event = 'role_change' OR f.game_status = 'active') "
+            "AND f.published_at >= ? AND f.published_at <= ? ORDER BY f.published_at DESC",
+            (since, until),
+        )
+
     def team_defenders(self, season: int, team: str, before_week: int) -> list[dict[str, Any]]:
         """The team's defenders this season before `before_week`, with season totals: player_id, name,
         position, games, snaps, pct (average share of the defensive snaps in the games he played on

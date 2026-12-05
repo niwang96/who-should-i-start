@@ -51,9 +51,11 @@ VISITOR_LIMITS = (
     VisitorLimit(6, timedelta(minutes=10), "10 minutes"),
     VisitorLimit(25, timedelta(days=1), "day"),
 )
-PROMPT_VERSION = 11  # bump when the prompt or schema changes, so cached answers aren't reused
+PROMPT_VERSION = 12  # bump when the prompt or schema changes, so cached answers aren't reused
 MAX_ATTEMPTS = 2
-# Baseline confidence from the projection gap (points): at least HIGH_MARGIN is high, MEDIUM_MARGIN medium.
+# Confidence from the projection gap (points): at least HIGH_MARGIN is high, MEDIUM_MARGIN medium.
+# It's the baseline's confidence and the most the AI's answer can have (`cap_confidence`): through
+# week 11 the AI's own "high" was right 4 of 9 times on the live benchmark, worse than its "medium".
 HIGH_MARGIN = 5.0
 MEDIUM_MARGIN = 2.0
 
@@ -85,6 +87,9 @@ Rules:
   higher. Never state a comparison the other way round.
 - Only the numbered facts (E1, E2, ...) are citable ids; the packet's first line and player
   headers aren't.
+- When the projections tie, the packet's first line says how the tie was broken (the better
+  FantasyPros rank, or the experts head to head), and that player is the baseline pick. Only if it
+  names no tie-break is the pick yours to make; then confidence is low.
 - The baseline is the expert consensus projection, which is usually right. Agree with it unless
   the evidence states a definite fact the projection hasn't caught up with: a player ruled out,
   inactive, activated, released or suspended, or a clear role change. A questionable or limited
@@ -109,7 +114,9 @@ Rules:
   facts: mention them if they help, but they never decide the pick, and a reason a fan gives
   counts only as that fan's claim.
 - confidence: high = one player is clearly better or the other may not play; medium = a clear
-  lean; low = a close call.
+  lean; low = a close call. Code caps it by the projection gap: high needs a gap of at least
+  5 pts, medium at least 2 pts, and a pick against the baseline is at most medium. Don't call
+  the choice clear when the gap is small.
 - Write like a friend who knows fantasy football: short, direct sentences. No dashes as
   punctuation, and no filler such as "Ultimately", "It's worth noting", "In conclusion",
   "delve" or "landscape"."""
@@ -287,8 +294,7 @@ def validate(raw: Any, packet: EvidencePacket) -> tuple[Decision | None, list[st
     if not 2 <= len(raw_factors) <= 3:
         problems.append("give 2 or 3 factors")
     disagreement = plain(str(raw.get("baseline_disagreement", "")))
-    tied = packet.baseline_margin == 0
-    if pick is not None and pick != packet.baseline_pick and not tied:
+    if pick is not None and pick != packet.baseline_pick and not packet.tie_open:
         cited = set(_CITED_ID.findall(disagreement))
         if not disagreement:
             problems.append("the pick differs from the baseline pick, so baseline_disagreement must explain why")
@@ -329,7 +335,8 @@ def consensus_reason(packet: EvidencePacket) -> str:
     """The baseline's reason in plain words, for the fallback answer users see."""
     scoring = packet.question.label
     if packet.baseline_margin == 0:
-        return f"The expert consensus projects them even in {scoring} scoring."
+        even = f"The expert consensus projects them even in {scoring} scoring"
+        return f"{even}, and {packet.baseline_tiebreak}." if packet.baseline_tiebreak else f"{even}."
     name = packet.names[packet.baseline_pick]
     return f"The expert consensus projects {name} {packet.baseline_margin:.1f} pts higher in {scoring} scoring."
 
@@ -338,8 +345,7 @@ def baseline_decision(packet: EvidencePacket, note: str) -> Decision:
     """The code baseline as a decision, used when the LLM is unavailable or its answer fails checks."""
     winner = packet.player(packet.baseline_pick)
     ids = [i.id for i in winner.items if i.kind in ("consensus", "projection")] or [i.id for i in winner.items[:1]]
-    margin = packet.baseline_margin
-    confidence: Confidence = "high" if margin >= HIGH_MARGIN else "medium" if margin >= MEDIUM_MARGIN else "low"
+    confidence = margin_confidence(packet.baseline_margin)
     factors = [Factor(consensus_reason(packet), ids)] if ids else []
     return Decision(
         pick=winner.player_id,
@@ -355,17 +361,35 @@ def cache_key(packet: EvidencePacket, model: str) -> str:
     return hashlib.sha256(f"{model}|v{PROMPT_VERSION}|{packet.to_text()}".encode()).hexdigest()
 
 
-def cap_confidence(decision: Decision, packet: EvidencePacket) -> Decision:
-    """A pick listed questionable or doubtful (injury report or news) is never "high" confidence.
+def margin_confidence(margin: float) -> Confidence:
+    """The confidence the projection gap supports: high from HIGH_MARGIN pts, medium from MEDIUM_MARGIN."""
+    return "high" if margin >= HIGH_MARGIN else "medium" if margin >= MEDIUM_MARGIN else "low"
 
-    Enforced in code because the model doesn't reliably follow this instruction.
+
+def _lower(a: Confidence, b: Confidence) -> Confidence:
+    return max(a, b, key=CONFIDENCES.index)
+
+
+def cap_confidence(decision: Decision, packet: EvidencePacket) -> Decision:
+    """The decision's confidence, capped in code, because the model's own rating didn't track results.
+
+    - At most what the projection gap supports (`margin_confidence`) for the baseline's pick.
+    - At most medium for a pick against the baseline (the projection says otherwise), and low
+      for either side of a tie code couldn't break.
+    - Never high for a pick listed questionable or doubtful (injury report or news), with a note.
     """
+    if decision.pick == decision.baseline_pick:
+        allowed = margin_confidence(packet.baseline_margin)
+    else:
+        allowed = "low" if packet.tie_open else "medium"
+    confidence = _lower(decision.confidence, allowed)
     picked = packet.player(decision.pick)
-    if decision.confidence != "high" or picked.game_status not in baseline.CAUTION_STATUSES:
-        return decision
-    cap_note = f"Confidence capped at medium: {picked.name} is listed {picked.game_status}."
-    note = f"{decision.note} {cap_note}" if decision.note else cap_note
-    return replace(decision, confidence="medium", note=note)
+    note = decision.note
+    if confidence == "high" and picked.game_status in baseline.CAUTION_STATUSES:
+        confidence = "medium"
+        cap_note = f"Confidence capped at medium: {picked.name} is listed {picked.game_status}."
+        note = f"{note} {cap_note}" if note else cap_note
+    return replace(decision, confidence=confidence, note=note)
 
 
 def with_citations(decision: Decision, packet: EvidencePacket) -> Decision:

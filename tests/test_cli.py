@@ -96,6 +96,12 @@ def _ranking(player_id, proj):
     )
 
 
+@pytest.fixture(autouse=True)
+def no_reddit(monkeypatch):
+    """News runs also fetch Reddit (a minute between requests); never for real in these tests."""
+    monkeypatch.setattr(ingest_main.reddit, "fetch_comments", lambda db, season, now: 0)
+
+
 def run_cli(monkeypatch, main, *args):
     monkeypatch.setattr(sys, "argv", ["prog", *args])
     main()

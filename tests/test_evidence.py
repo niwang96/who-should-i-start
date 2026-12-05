@@ -1,10 +1,16 @@
+import json
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
 
-from startsit import decide
+from startsit import baseline, decide
 from startsit.evidence import (
+    EvidencePacket,
+    PlayerEvidence,
     PlayerLookupError,
+    Question,
+    break_tie,
     build_packet,
     current_week,
     find_player,
@@ -421,7 +427,6 @@ def test_a_past_question_sees_only_rankings_and_projections_from_then(seeded):
 
 
 def test_a_stored_packet_reads_back_exactly(seeded):
-    from startsit.evidence import EvidencePacket
 
     packet = build_packet(seeded, ["NACUA", "SMITH"], "half", 2026, 7, as_of=datetime(2026, 10, 24, tzinfo=UTC))
     again = EvidencePacket.from_json(packet.to_json())
@@ -436,7 +441,6 @@ def vote(comment_id, player_id, verdict, published_at, reason=None):
 
 
 def test_crowd_votes_from_this_weeks_threads_become_one_item_and_a_crowd_pick(seeded):
-    from startsit.evidence import EvidencePacket
 
     seeded.upsert("games", [dict(game(6, "LV", "LA"), gameday="2026-10-18")])  # NACUA's last game
     seeded.upsert(
@@ -649,3 +653,77 @@ def test_the_opponents_key_defenders_who_cant_play(jets):
     )
     assert item.source_url == "https://example.com/news/36"
     assert "defense" not in decide.OVERRIDE_KINDS  # matchup context, never a reason to go against the experts
+
+
+def _tied(pid, position="WR", ecr=None, pos_rank=None, experts=None):
+    return PlayerEvidence(
+        pid,
+        pid.title(),
+        position,
+        "PHI",
+        baseline.BaselineScore(pid, 10.0),
+        ecr=ecr,
+        pos_rank=pos_rank,
+        experts_ahead=experts,
+        experts_total=50 if experts is not None else None,
+    )
+
+
+def test_a_tie_is_broken_by_the_better_rank_within_a_position():
+    assert break_tie([_tied("A", ecr=27.0, pos_rank="WR27"), _tied("B", ecr=24.1, pos_rank="WR24")]) == (
+        "B",
+        "B has the better FantasyPros rank (WR24 vs WR27)",
+    )
+
+
+def test_a_tie_across_positions_or_with_equal_ranks_falls_to_the_experts_head_to_head():
+    rb = _tied("A", position="RB", ecr=20.0, pos_rank="RB20", experts=18)
+    wr = _tied("B", ecr=24.1, pos_rank="WR24", experts=32)
+    assert break_tie([rb, wr]) == ("B", "more FantasyPros experts rank B ahead (32 of 50)")
+    same = [_tied("A", ecr=24.0, experts=30), _tied("B", ecr=24.0, experts=20)]
+    assert break_tie(same) == ("A", "more FantasyPros experts rank A ahead (30 of 50)")
+
+
+def test_a_tie_with_nothing_to_break_it_stays_open():
+    assert break_tie([_tied("A", position="RB", ecr=20.0), _tied("B", ecr=24.0)]) is None
+    assert break_tie([_tied("A", ecr=20.0), _tied("B")]) is None  # one unranked, no split
+    assert break_tie([_tied("A", experts=25), _tied("B", experts=25)]) is None
+
+
+def test_only_the_tied_leaders_are_compared():
+    leader_a, leader_b = _tied("A", ecr=30.0, pos_rank="WR30"), _tied("B", ecr=28.0, pos_rank="WR28")
+    behind = replace(_tied("C", ecr=5.0, pos_rank="WR5"), score=baseline.BaselineScore("C", 4.0))
+    assert break_tie([leader_a, leader_b, behind])[0] == "B"
+
+
+def test_packet_breaks_a_projection_tie_and_says_so(seeded):
+    seeded.upsert("rankings", [ranking("NACUA", 15.1, pos_rank="WR12", ecr=12.0)])
+    p = build_packet(seeded, ["SMITH", "NACUA"], "ppr", 2026, 7)
+    assert (p.baseline_pick, p.baseline_margin, p.tie_open) == ("NACUA", 0.0, False)
+    assert p.baseline_tiebreak == "Puka Nacua has the better FantasyPros rank (WR12 vs WR16)"
+    assert (
+        p.to_text()
+        .splitlines()[0]
+        .endswith(
+            "has DeVonta Smith and Puka Nacua tied at 15.1 pts; tie broken for Puka Nacua: "
+            "Puka Nacua has the better FantasyPros rank (WR12 vs WR16)."
+        )
+    )
+    again = EvidencePacket.from_json(p.to_json())
+    assert (again.baseline_tiebreak, again.players[1].pos_rank) == (p.baseline_tiebreak, "WR12")
+
+
+def test_an_old_stored_packet_has_no_tie_break():
+    data = json.loads(EvidencePacket(Question(2026, 7, "ppr"), [_tied("A"), _tied("B")], "A", 0.0).to_json())
+    del data["baseline_tiebreak"]
+    for p in data["players"]:
+        del p["ecr"], p["pos_rank"]
+    old = EvidencePacket.from_json(json.dumps(data))
+    assert old.tie_open and old.players[0].ecr is None
+
+
+def test_a_gap_that_rounds_to_zero_is_not_a_tie():
+    a, b = _tied("A", ecr=20.0, pos_rank="WR20"), replace(_tied("B", ecr=24.0), score=baseline.BaselineScore("B", 9.96))
+    assert break_tie([a, b]) is None
+    assert not EvidencePacket(Question(2026, 7, "ppr"), [a, b], "A", 0.0).tie_open
+    assert EvidencePacket(Question(2026, 7, "ppr"), [a, replace(b, score=a.score)], "A", 0.0).tie_open

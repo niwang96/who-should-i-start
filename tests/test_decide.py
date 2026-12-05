@@ -1,10 +1,23 @@
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from startsit.baseline import BaselineScore
-from startsit.decide import Decision, Factor, build_prompt, decide, reset_time, validate
+from startsit.decide import (
+    HIGH_MARGIN,
+    MEDIUM_MARGIN,
+    SYSTEM_PROMPT,
+    Decision,
+    Factor,
+    baseline_decision,
+    build_prompt,
+    cap_confidence,
+    decide,
+    reset_time,
+    validate,
+)
 from startsit.evidence import EvidenceItem, EvidencePacket, PlayerEvidence, Question
 from startsit.llm import BudgetedLLM, FakeProvider, LLMError, QuotaExceeded, RateLimited, VisitorLimit
 
@@ -146,6 +159,49 @@ def test_a_disagreement_is_kept_only_when_the_pick_differs():
 def test_a_tie_needs_no_disagreement():
     decision, problems = validate(answer(pick="P1"), make_packet(margin=0, a_points=10, b_points=10))
     assert problems == [] and decision.pick == "SMITH"
+
+
+def test_a_tie_broken_in_code_needs_a_definite_fact_like_any_baseline_pick():
+    packet = replace(make_packet(margin=0, a_points=10, b_points=10), baseline_tiebreak="Puka Nacua ranks higher")
+    soft = answer(pick="P1", confidence="low", disagreement="Smith has the better matchup [E1].")
+    assert validate(soft, packet)[0] is None
+    fact = answer(pick="P1", confidence="low", disagreement="Smith over Nacua [E2].")
+    assert validate(fact, packet)[0].pick == "SMITH"
+
+
+def test_the_fallback_names_the_tie_break():
+    packet = replace(make_packet(margin=0, a_points=10, b_points=10), baseline_tiebreak="Puka Nacua ranks higher")
+    decision = baseline_decision(packet, "note")
+    assert decision.factors[0].text == (
+        "The expert consensus projects them even in half-PPR scoring, and Puka Nacua ranks higher."
+    )
+    assert decision.confidence == "low"
+
+
+@pytest.mark.parametrize(
+    "margin,pick,tiebreak,given,expected",
+    [
+        (6.4, "NACUA", None, "high", "high"),  # a clear gap allows high
+        (HIGH_MARGIN - 0.1, "NACUA", None, "high", "medium"),
+        (MEDIUM_MARGIN - 0.1, "NACUA", None, "high", "low"),
+        (MEDIUM_MARGIN, "NACUA", None, "medium", "medium"),
+        (1.0, "NACUA", None, "low", "low"),  # never raised
+        (6.4, "SMITH", None, "high", "medium"),  # against the baseline: at most medium
+        (0.0, "SMITH", None, "medium", "low"),  # a tie code couldn't break: either side is low
+        (0.0, "NACUA", "Nacua ranks higher", "high", "low"),  # a tie code broke: the gap is still 0
+        (0.0, "SMITH", "Nacua ranks higher", "high", "medium"),  # against it, on a fact: at most medium
+    ],
+)
+def test_confidence_is_capped_by_the_projection_gap(margin, pick, tiebreak, given, expected):
+    points = {"a_points": 10, "b_points": 10} if margin == 0 else {}
+    packet = replace(make_packet(margin=margin, **points), baseline_tiebreak=tiebreak)
+    decision = Decision(pick, given, [], baseline_pick="NACUA")
+    capped = cap_confidence(decision, packet)
+    assert (capped.confidence, capped.note) == (expected, None)
+
+
+def test_the_prompt_states_the_confidence_caps():
+    assert f"at least\n  {HIGH_MARGIN:g} pts, medium at least {MEDIUM_MARGIN:g} pts" in SYSTEM_PROMPT
 
 
 def test_decide_caches_and_attaches_citations(db):
