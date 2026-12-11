@@ -30,7 +30,7 @@ from fastapi.templating import Jinja2Templates
 from markupsafe import Markup, escape
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 
-from startsit import experts
+from startsit import experts, learn
 from startsit.db import Database, utc_now
 from startsit.decide import HIGH_MARGIN, MEDIUM_MARGIN, Decision, decide, decide_llm, record_recommendation
 from startsit.evaluate import CONFIDENCES, OVERRIDE_LABELS, Report, build_report, group_of
@@ -72,6 +72,7 @@ def experts_client() -> FantasyProsClient | None:
     return FantasyProsClient(key, timeout=EXPERTS_TIMEOUT, min_interval=0.0, throttle_wait=0.5) if key else None
 
 
+MODEL_CACHE_SECONDS = 3600  # the learned model is retrained once a day
 RECORD_CACHE_SECONDS = 3600  # results change once a day, when the stats refresh scores the new games
 
 # The track record page's groups, in the order shown (keys from startsit.evaluate.group_of).
@@ -237,6 +238,7 @@ def create_app(
     setup_done = False  # create missing tables once per process, not on every request
     matchers: Expiring[str, PlayerMatcher] = Expiring(PLAYER_CACHE_SECONDS)
     reports: Expiring[int, Report] = Expiring(RECORD_CACHE_SECONDS)
+    models: Expiring[int, learn.Model | None] = Expiring(MODEL_CACHE_SECONDS)
 
     def get_db() -> Iterator[Database]:
         nonlocal setup_done
@@ -311,8 +313,9 @@ def create_app(
         info = week_info(db)
         if info is None:
             raise ValueError("No data yet. Please try again later.")
+        model = models.get(0, lambda: learn.current_model(db))
         packet: EvidencePacket = packet_for_names(
-            db, names, scoring, info.season, info.week, matcher(db), as_of=clock()
+            db, names, scoring, info.season, info.week, matcher(db), as_of=clock(), model=model
         )
         if started := [p for p in packet.players if p.game_started]:
             # A player whose game has kicked off is locked in or out of the lineup in most leagues, so
@@ -321,7 +324,7 @@ def create_app(
         started_at = time.monotonic()
         ids = [p.player_id for p in packet.players]
         if experts.ensure(db, fantasypros(), info.season, info.week, ids, clock()):
-            packet = build_packet(db, ids, scoring, info.season, info.week, as_of=clock())
+            packet = build_packet(db, ids, scoring, info.season, info.week, as_of=clock(), model=model)
         ai_seconds = max(MIN_AI_SECONDS, AI_ANSWER_SECONDS - (time.monotonic() - started_at))
         decision: Decision = decide(db, packet, llm_factory(db, visitor), deadline=ai_seconds)
         try:
@@ -335,7 +338,9 @@ def create_app(
         season = db.latest_season()
         report = reports.get(season, lambda: build_report(db, season)) if season is not None else None
         return templates.TemplateResponse(
-            request, "record.html", {"info": week_info(db), "report": report, "groups": RECORD_GROUPS}
+            request,
+            "record.html",
+            {"info": week_info(db), "report": report, "groups": RECORD_GROUPS, "model": db.latest_model()},
         )
 
     @app.get("/record/{rec_id}", response_class=HTMLResponse)

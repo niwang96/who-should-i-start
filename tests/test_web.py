@@ -385,3 +385,46 @@ def test_dark_mode_follows_the_browser_and_a_remembered_toggle(path):
     assert "localStorage" in js and "prefers-color-scheme: dark" in js
     css = client.get("/static/style.css").text
     assert ':root:not([data-theme="light"])' in css and ':root[data-theme="dark"]' in css
+
+
+def store_model(path, promoted=True):
+    from test_learned_pick import model
+
+    with Database(path) as db:
+        db.upsert(
+            "models",
+            [
+                dict(
+                    model_id="2026-10-24T10:00:00+00:00",
+                    trained_at="2026-10-24T10:00:00+00:00",
+                    season=2026,
+                    through_week=6,
+                    model_json=model(promoted=promoted).to_json(),
+                    promoted=int(promoted),
+                    report="learned model: in charge",
+                )
+            ],
+        )
+
+
+def test_with_the_learned_model_in_charge_answers_start_from_its_pick(path):
+    store_model(path)  # it favors the lower projection: Bravo Back, where the experts favor Alpha Back
+    r = ask(client_for(path), "Alpha Back", "Bravo Back")
+    assert "Start <strong>Bravo Back</strong>" in r.text and "Learned-model pick" in r.text
+    assert "so this is our learned model&#39;s pick" in r.text and "<strong>High</strong> 75%+" in r.text
+
+    def agree(prompt):
+        return dict(ANSWER, pick=re.search(r"Baseline pick: (P\d)", prompt)[1])
+
+    r = ask(client_for(path, FakeProvider(respond=agree)), "Alpha Back", "Bravo Back", ip="203.0.113.8")
+    assert "Start <strong>Bravo Back</strong>" in r.text and "starting from\n        our learned model" in r.text
+    with Database(path) as db:
+        rows = db.query("SELECT baseline_pick, learned_pick FROM recommendations")
+    assert rows == [{"baseline_pick": "A", "learned_pick": "B"}] * 2
+
+
+def test_the_track_record_says_whether_the_learned_model_is_in_charge(path):
+    store_model(path, promoted=False)
+    assert "Learned model: in shadow mode" in client_for(path).get("/record").text
+    store_model(path, promoted=True)
+    assert "Learned model: in charge" in client_for(path).get("/record").text

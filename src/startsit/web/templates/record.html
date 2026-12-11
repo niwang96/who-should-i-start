@@ -14,6 +14,13 @@
     for the expert consensus and for the code baseline, so the three can be compared on the same
     questions.</p>
 
+  {% if model %}
+  <p class="note">Learned model: {% if model.promoted %}in charge. It has beaten the expert projection
+    on past results, so the AI starts from its pick instead.{% else %}in shadow mode. Its picks are
+    scored here, but the AI starts from the experts' pick until the model beats them on past
+    results by a clear margin.{% endif %}</p>
+  {% endif %}
+
   {% set shown = groups | selectattr("key", "in", report.totals if report else {}) | list %}
   {% if not shown %}
   <p class="empty">Nothing scored yet. Picks are scored once the week's games are in the stats, usually by Tuesday.</p>
@@ -23,6 +30,7 @@
   {% set s = report.totals[g.key] %}
   {% set crowd = s.crowd_all.decided > 0 %}
   {% set experts = s.experts_all.decided > 0 %}
+  {% set learned = s.learned_all.decided > 0 %}
   <article class="card" id="{{ g.key }}">
     <h3>{{ g.title }}</h3>
     <p class="meta">{{ g.about }}</p>
@@ -58,6 +66,13 @@
         <span class="detail">{{ of(s.experts) }} · where fetched</span>
       </div>
       {% endif %}
+      {% if s.learned.decided %}
+      <div class="tile">
+        <span class="label">Learned model</span>
+        <span class="value">{{ pct(s.learned) }}</span>
+        <span class="detail">{{ of(s.learned) }}</span>
+      </div>
+      {% endif %}
     </div>
     {% if s.ai.decided < 100 %}
     <p class="note">Small sample: with {{ s.ai.decided }} decided matchups, differences of a few points are
@@ -72,7 +87,7 @@
     <div class="table-wrap">
       <table>
         <caption>By week (on the matchups the AI answered)</caption>
-        <thead><tr><th scope="col">Week</th><th scope="col">Matchups</th><th scope="col">AI</th><th scope="col">Consensus</th><th scope="col">Baseline</th>{% if crowd %}<th scope="col">Crowd</th>{% endif %}{% if experts %}<th scope="col">Experts</th>{% endif %}</tr></thead>
+        <thead><tr><th scope="col">Week</th><th scope="col">Matchups</th><th scope="col">AI</th><th scope="col">Consensus</th><th scope="col">Baseline</th>{% if crowd %}<th scope="col">Crowd</th>{% endif %}{% if experts %}<th scope="col">Experts</th>{% endif %}{% if learned %}<th scope="col">Learned</th>{% endif %}</tr></thead>
         <tbody>
           {% for week, w in report.weeks[g.key] | dictsort(reverse=true) %}
           <tr>
@@ -83,6 +98,7 @@
             <td>{{ pct(w.baseline) }}</td>
             {% if crowd %}<td>{{ pct(w.crowd) }}</td>{% endif %}
             {% if experts %}<td>{{ pct(w.experts) }}</td>{% endif %}
+            {% if learned %}<td>{{ pct(w.learned) }}</td>{% endif %}
           </tr>
           {% endfor %}
         </tbody>
@@ -94,7 +110,7 @@
       <summary>All {{ all | length }} matchups, with why the AI picked who it did</summary>
       <div class="table-wrap">
         <table>
-          <thead><tr><th scope="col">Week</th><th scope="col">Matchup (actual points)</th><th scope="col">AI</th><th scope="col">Consensus</th><th scope="col">Baseline</th>{% if crowd %}<th scope="col">Crowd</th>{% endif %}{% if experts %}<th scope="col">Experts</th>{% endif %}<th scope="col"></th></tr></thead>
+          <thead><tr><th scope="col">Week</th><th scope="col">Matchup (actual points)</th><th scope="col">AI</th><th scope="col">Consensus</th><th scope="col">Baseline</th>{% if crowd %}<th scope="col">Crowd</th>{% endif %}{% if experts %}<th scope="col">Experts</th>{% endif %}{% if learned %}<th scope="col">Learned</th>{% endif %}<th scope="col"></th></tr></thead>
           <tbody>
             {% for m in all %}
             <tr>
@@ -106,6 +122,7 @@
               <td>{{ verdict(m.baseline_hit) }} {{ m.baseline_pick }}</td>
               {% if crowd %}<td>{% if m.crowd_pick %}{{ verdict(m.crowd_hit) }} {{ m.crowd_pick }}{% else %}<span class="muted">no lean</span>{% endif %}</td>{% endif %}
               {% if experts %}<td>{% if m.experts_pick %}{{ verdict(m.experts_hit) }} {{ m.experts_pick }}{% else %}<span class="muted">none</span>{% endif %}</td>{% endif %}
+              {% if learned %}<td>{% if m.learned_pick %}{{ verdict(m.learned_hit) }} {{ m.learned_pick }}{% else %}<span class="muted">none</span>{% endif %}</td>{% endif %}
               <td><a class="why" href="/record/{{ m.rec_id }}">Why?</a></td>
             </tr>
             {% endfor %}
@@ -175,7 +192,12 @@
       mostly refuses our automated reads, so many weeks have few or no crowd picks.
       <strong>Experts head to head:</strong> the player more FantasyPros experts rank ahead of the other
       in the question's scoring format, from their individual weekly ranks. It's fetched for a limited
-      number of matchups a day, so it's scored on fewer matchups.</p>
+      number of matchups a day, so it's scored on fewer matchups.
+      <strong>Learned model:</strong> a small model trained on thousands of past close matchups (2021
+      on) that weighs the expert projection, expert rank, recent usage, betting lines and injury
+      tags. It's retrained every week with the newest results and checked on weeks it never saw.
+      It becomes the pick the AI starts from only once it beats the expert projection where the two
+      disagree, by more than luck explains, and goes back to shadow mode if it falls behind.</p>
     <p>The ± is a 95% margin of error. The benchmark matchups are deliberately close calls (players the
       experts rank side by side), so all three methods are expected to land near 50%. Even a few points
       above that is a real edge.</p>

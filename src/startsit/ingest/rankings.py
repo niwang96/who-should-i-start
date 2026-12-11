@@ -26,6 +26,7 @@ import polars as pl
 
 from startsit.db import TABLES
 from startsit.http import get_bytes
+from startsit.names import TEAM_ALIASES
 
 BASE_URL = "https://raw.githubusercontent.com/dynastyprocess/data/master/files"
 RANKINGS_URL = f"{BASE_URL}/fp_latest_weekly.csv"
@@ -98,6 +99,40 @@ def infer_week(kickoff_ts: pl.Series, games: pl.DataFrame) -> int | None:
     return int(weeks["week"].mode().sort()[-1])
 
 
+def _nflverse_team(col: pl.Expr) -> pl.Expr:
+    return col.replace(TEAM_ALIASES)
+
+
+def infer_week_by_opponent(skill: pl.DataFrame, games: pl.DataFrame) -> int | None:
+    """The week whose games pair the most listed teams with their listed opponents, or None.
+
+    For scrapes without kickoff times (2026 week 1, and every season before 2026): each row's
+    team and opponent ("at JAC", "vs. MIN"), in FantasyPros abbreviations, matched against the
+    schedule's games in either direction.
+    """
+    if not {"team", "player_opponent"} <= set(skill.columns):
+        return None
+    pairs = (
+        skill.select(
+            _nflverse_team(pl.col("team")).alias("team"),
+            _nflverse_team(pl.col("player_opponent").str.replace(r"^(vs\.?|at|@)\s*", "")).alias("opp"),
+        )
+        .drop_nulls()
+        .unique()
+    )
+    sched = games.select("week", "home_team", "away_team")
+    both = pl.concat(
+        [
+            sched.select("week", pl.col("home_team").alias("team"), pl.col("away_team").alias("opp")),
+            sched.select("week", pl.col("away_team").alias("team"), pl.col("home_team").alias("opp")),
+        ]
+    )
+    weeks = pairs.join(both, on=["team", "opp"], how="inner")
+    if weeks.is_empty():
+        return None
+    return int(weeks["week"].mode().sort()[-1])
+
+
 def build_rankings(raw: RawRankings, games: pl.DataFrame, season: int) -> pl.DataFrame:
     """One row per ranked QB/RB/WR/TE for the scrape's week, keyed to GSIS ids.
 
@@ -105,9 +140,13 @@ def build_rankings(raw: RawRankings, games: pl.DataFrame, season: int) -> pl.Dat
     keeps a backfill of an old season from filing this week's rankings under it.
     """
     skill = raw.rankings.filter(pl.col("page").is_in(SKILL_PAGES))
-    if "player_game_kickoff_ts" not in skill.columns:  # 2026 week 1 scrapes lack it
-        return pl.DataFrame(schema=TABLES["rankings"].polars_schema())
-    week = infer_week(skill["player_game_kickoff_ts"], games.filter(pl.col("season") == season))
+    season_games = games.filter(pl.col("season") == season)
+    if "player_game_kickoff_ts" in skill.columns:
+        week = infer_week(skill["player_game_kickoff_ts"], season_games)
+    else:  # older scrapes (and 2026 week 1) have no kickoff times
+        week = infer_week_by_opponent(skill, season_games)
+    if "player_game_status" not in skill.columns:  # not in scrapes before 2026
+        skill = skill.with_columns(pl.lit(None, dtype=pl.String).alias("player_game_status"))
     if week is None or skill.is_empty():
         return pl.DataFrame(schema=TABLES["rankings"].polars_schema())
 

@@ -256,7 +256,7 @@ def test_ingest_runs_the_benchmark_only_when_due_and_with_a_key(tmp_path, monkey
     path = seed(tmp_path / "b.db")  # week 7, first Sunday kickoff Oct 25 1pm Eastern (17:00 UTC): due from 14:00
     calls = []
     monkeypatch.setattr(
-        ingest_main.benchmark, "run", lambda db, llm, season, week, fantasypros: calls.append(week) or 3
+        ingest_main.benchmark, "run", lambda db, llm, season, week, fantasypros, model: calls.append(week) or 3
     )
     with Database(path) as db:
         assert ingest_main.run_benchmark(db, 2026, datetime(2026, 10, 25, 12, 0, tzinfo=UTC)) == 0  # not yet
@@ -366,3 +366,50 @@ def test_a_scrape_without_kickoff_times_has_no_week():
     raw.rankings = raw.rankings.drop("player_game_kickoff_ts")
     games = pl.DataFrame(schema=TABLES["games"].polars_schema())
     assert rankings.build_rankings(raw, games, 2026).is_empty()
+
+
+def test_history_builds_each_past_season_once_then_this_seasons_weeks_and_retrains(tmp_path, monkeypatch, caplog):
+    from test_learn import training_rows, usage_world
+
+    from startsit import history
+
+    fetched: list[int] = []
+    built: list[tuple[int, object]] = []
+
+    def fetch(season):
+        fetched.append(season)
+        return make_raw(stats=[stat_row("G1", 1)], snaps=[snap("P1", 1, 0.8)])
+
+    def build(season, load, weeks=None, player_ids=None):
+        built.append((season, weeks))
+        rows = training_rows(usage_world([season], weeks=weeks or range(2, 5), per_week=4, seed=season))
+        return [r | dict(player_a=f"{season}{r['player_a']}", player_b=f"{season}{r['player_b']}") for r in rows]
+
+    monkeypatch.setattr(ingest_main.nflverse, "fetch", fetch)
+    monkeypatch.setattr(ingest_main.history, "build", build)
+    monkeypatch.setattr(ingest_main.history, "finished_weeks", lambda db, season: [2, 3])
+    monkeypatch.setattr(ingest_main.rankings, "_read_csv", lambda url: "ids")
+    caplog.set_level("INFO")
+    path = str(tmp_path / "h.db")
+    run_cli(monkeypatch, ingest_main.main, "--season", "2026", "--db", path, "--only", "history")
+    assert built == [(s, None) for s in range(history.FIRST_SEASON, 2026)] + [(2026, [2, 3])]
+    assert "learned model:" in caplog.text
+    with Database(path) as db:
+        assert db.training_weeks(2026) == {2, 3} and db.latest_model() is not None
+        # A second run builds nothing new: every season and finished week is in.
+        fetched.clear()
+        built.clear()
+        assert ingest_main.run_history(db, 2026) == 0
+        assert built == [] and fetched == [2026]
+
+
+def test_the_daily_refresh_retrains_even_when_no_week_is_new(tmp_path, monkeypatch):
+    from startsit import learn
+
+    trained: list[int] = []
+    monkeypatch.setattr(ingest_main.history, "finished_weeks", lambda db, season: [])
+    monkeypatch.setattr(learn, "relearn", lambda db, season: trained.append(season))
+    raw = make_raw(stats=[stat_row("G1", 1)], snaps=[snap("P1", 1, 0.8)])
+    with Database(str(tmp_path / "l.db")) as db:
+        assert ingest_main.run_learning(db, raw, 2026) == 0
+    assert trained == [2026]

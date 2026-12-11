@@ -17,18 +17,27 @@
 {% include "_evidence.html" %}
 {% else %}
 {% set pick = packet.player(decision.pick) %}
+{% set model_led = packet.model_in_charge %}
+{% set start_label = "our learned model's pick" if model_led else "the expert-consensus pick" %}
 <article class="answer">
   <div class="verdict-col">
     <p class="verdict">Start <strong>{{ pick.name }}</strong></p>
     <p class="meta">
       <span class="confidence {{ decision.confidence }}">{{ decision.confidence|capitalize }} confidence</span>
-      <span class="source">{{ source_labels[decision.source] }}</span>
+      <span class="source">{{ "Learned-model pick" if model_led and decision.source == "baseline" else source_labels[decision.source] }}</span>
       <span>{{ scoring_labels[packet.question.scoring] }}, week {{ packet.question.week }}</span>
     </p>
     {% if decision.note %}<p class="note">{{ decision.note }}</p>{% endif %}
     <details class="explain">
       <summary>What do the confidence and "{{ source_labels[decision.source] }}" mean?</summary>
-      {% if decision.source == "baseline" %}
+      {% if decision.source == "baseline" and model_led %}
+      <p><strong>Learned-model pick:</strong> the AI wasn't used (the note above says why), so this is
+        the pick of our learned model: trained on thousands of past matchups, it has beaten the expert
+        consensus on past results. It weighs the experts' projection and rank, recent usage, betting
+        lines and injury tags.</p>
+      <p><strong>Confidence</strong> comes from the model's chance that this player outscores the other:
+        <strong>High</strong> 75%+, <strong>Medium</strong> 60% to 75%, <strong>Low</strong> under 60%.</p>
+      {% elif decision.source == "baseline" %}
       <p><strong>Expert-consensus pick:</strong> the AI wasn't used (the note above says why), so this
         is the player with the higher FantasyPros consensus projection in your scoring format, adjusted
         for injuries and byes.</p>
@@ -37,14 +46,17 @@
         <strong>Medium</strong> {{ "%g"|format(medium_margin) }} to {{ "%g"|format(high_margin) }} points,
         <strong>Low</strong> under {{ "%g"|format(medium_margin) }} points (a close call).</p>
       {% else %}
-      <p><strong>AI pick:</strong> an AI weighed only the evidence listed below, starting from the expert
-        consensus, and every reason was checked against that evidence before you saw it.</p>
+      <p><strong>AI pick:</strong> an AI weighed only the evidence listed below, starting from
+        {{ "our learned model's pick (trained on past results, it has beaten the expert consensus)" if model_led else "the expert consensus" }},
+        and every reason was checked against that evidence before you saw it.</p>
       <p><strong>Confidence</strong> is how clear-cut the choice is. <strong>High:</strong> one player is
         clearly better, or the other may not play. <strong>Medium:</strong> a clear lean.
         <strong>Low:</strong> a close call; either choice is reasonable. The AI can't rate a pick higher
-        than the gap between the two projections allows: High needs {{ "%g"|format(high_margin) }}+ points,
-        Medium {{ "%g"|format(medium_margin) }}+. A pick against the expert consensus is at most Medium,
-        and a player listed questionable or doubtful is never rated High.</p>
+        {% if model_led %}than the learned model's chance that it wins allows: High needs 75%+, Medium 60%+.
+        A pick against the model is at most Medium{% else %}than the gap between the two projections allows:
+        High needs {{ "%g"|format(high_margin) }}+ points, Medium {{ "%g"|format(medium_margin) }}+. A pick
+        against the expert consensus is at most Medium{% endif %}, and a player listed questionable or
+        doubtful is never rated High.</p>
       {% endif %}
     </details>
   </div>
@@ -57,7 +69,7 @@
       {% endfor %}
     </ul>
     {% if decision.baseline_disagreement %}
-    <p class="disagreement"><strong>Why not {{ names[decision.baseline_pick] }}, the expert-consensus pick:</strong>
+    <p class="disagreement"><strong>Why not {{ names[decision.baseline_pick] }}, {{ start_label }}:</strong>
       {{ decision.baseline_disagreement|link_citations(packet.item_ids) }}</p>
     {% endif %}
     {% set crowd = packet.crowd_pick %}

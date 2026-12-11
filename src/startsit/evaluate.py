@@ -8,7 +8,8 @@ adds value:
 - the raw FantasyPros consensus as of the day asked (better rank within a position, else the
   higher PPR projection; no availability or scoring adjustments),
 - the Reddit crowd's lean, when it had one (`EvidencePacket.crowd_pick`, logged when asked),
-- the FantasyPros experts' head-to-head majority, when the split was fetched (`EvidencePacket.experts_pick`).
+- the FantasyPros experts' head-to-head majority, when the split was fetched (`EvidencePacket.experts_pick`),
+- the learned model's pick (`startsit.learn`), in charge or in shadow mode, where a model existed.
 
 Actual points come from the nflverse weekly stats the daily ingest loads. A player with no
 stats scores 0 once his team's game is in the data (or his team was on bye); until then the
@@ -39,9 +40,10 @@ GROUPS = {BENCHMARK: "benchmark", BACKFILL: "backfill"}  # anything else is a re
 AI_SOURCES = {"llm", "cache"}
 REASON_CHARS = 160  # of an override's reason, in the text report
 # Why the AI went against the baseline: a definite fact it cited (the only reason the override rule
-# accepts when the baseline favors someone), a tie it broke, or neither (from before the rule).
-FACT, TIE, OTHER = "fact", "tie", "other"
-OVERRIDE_LABELS = {FACT: "definite fact", TIE: "tie-break", OTHER: "other"}
+# accepts when the baseline favors someone), the learned model's pick it started from (when the
+# model was in charge), a tie it broke, or neither (from before the rule).
+FACT, MODEL, TIE, OTHER = "fact", "model", "tie", "other"
+OVERRIDE_LABELS = {FACT: "definite fact", MODEL: "learned model", TIE: "tie-break", OTHER: "other"}
 
 
 def cited_kinds(packet_json: str, decision_json: str) -> tuple[tuple[str, ...], str, float]:
@@ -53,9 +55,17 @@ def cited_kinds(packet_json: str, decision_json: str) -> tuple[tuple[str, ...], 
     return tuple(dict.fromkeys(cited)), reason, float(packet.get("baseline_margin") or 0.0)
 
 
-def override_kind(kinds: tuple[str, ...], margin: float) -> str:
+def followed_model(row: dict[str, Any]) -> bool:
+    """Whether the pick was the learned model's, as the pick the AI started from (model in charge)."""
+    start = json.loads(row["decision_json"]).get("baseline_pick")
+    return start != row["baseline_pick"] and row["pick"] == start
+
+
+def override_kind(kinds: tuple[str, ...], margin: float, model: bool = False) -> str:
     if set(kinds) & OVERRIDE_KINDS:
         return FACT
+    if model:
+        return MODEL
     return TIE if margin == 0 else OTHER
 
 
@@ -131,6 +141,7 @@ def evaluate(db: Database, rec: RecommendationRow, now: datetime) -> EvaluationR
         consensus_hit=hit(consensus, points),
         crowd_hit=hit(rec["crowd_pick"], points),
         experts_hit=hit(rec["experts_pick"], points),
+        learned_hit=hit(rec["learned_pick"], points),
     )
 
 
@@ -183,11 +194,13 @@ class Summary:
     consensus_all: Rate = field(default_factory=Rate)
     crowd_all: Rate = field(default_factory=Rate)
     experts_all: Rate = field(default_factory=Rate)
+    learned_all: Rate = field(default_factory=Rate)
     ai: Rate = field(default_factory=Rate)
     baseline: Rate = field(default_factory=Rate)
     consensus: Rate = field(default_factory=Rate)
     crowd: Rate = field(default_factory=Rate)
     experts: Rate = field(default_factory=Rate)  # FantasyPros experts' head-to-head majority, where fetched
+    learned: Rate = field(default_factory=Rate)  # the learned model's pick, where a model existed
     overrides: Rate = field(default_factory=Rate)  # AI picks that went against the baseline: was the AI right?
     overrides_by_kind: dict[str, Rate] = field(default_factory=lambda: {k: Rate() for k in OVERRIDE_LABELS})
     by_confidence: dict[str, Rate] = field(default_factory=lambda: {c: Rate() for c in CONFIDENCES})
@@ -198,6 +211,7 @@ class Summary:
         self.consensus_all.add(row["consensus_hit"])
         self.crowd_all.add(row["crowd_hit"])
         self.experts_all.add(row["experts_hit"])
+        self.learned_all.add(row["learned_hit"])
         if row["source"] not in AI_SOURCES:
             return
         self.ai_answered += 1
@@ -206,10 +220,11 @@ class Summary:
         self.consensus.add(row["consensus_hit"])
         self.crowd.add(row["crowd_hit"])
         self.experts.add(row["experts_hit"])
+        self.learned.add(row["learned_hit"])
         if row["pick"] != row["baseline_pick"]:
             self.overrides.add(row["pick_hit"])
             kinds, _, margin = cited_kinds(row["packet_json"], row["decision_json"])
-            self.overrides_by_kind[override_kind(kinds, margin)].add(row["pick_hit"])
+            self.overrides_by_kind[override_kind(kinds, margin, followed_model(row))].add(row["pick_hit"])
         if row["confidence"] in self.by_confidence:
             self.by_confidence[row["confidence"]].add(row["pick_hit"])
 
@@ -233,6 +248,9 @@ class Matchup:
     crowd_hit: int | None = None
     experts_pick: str | None = None
     experts_hit: int | None = None
+    learned_pick: str | None = None
+    learned_hit: int | None = None
+    model_override: bool = False  # the AI took the learned model's pick over the baseline (model in charge)
     reason: str = ""  # why the AI went against the baseline (its baseline_disagreement), if it did
     reason_kinds: tuple[str, ...] = ()  # the kinds of evidence that reason cites, e.g. ("news",)
     baseline_margin: float = 0.0  # the baseline's edge in points when asked (0 = a tie)
@@ -244,8 +262,8 @@ class Matchup:
 
     @property
     def override_kind(self) -> str:
-        """fact, tie or other (OVERRIDE_LABELS), for an override."""
-        return override_kind(self.reason_kinds, self.baseline_margin)
+        """fact, model, tie or other (OVERRIDE_LABELS), for an override."""
+        return override_kind(self.reason_kinds, self.baseline_margin, self.model_override)
 
     @staticmethod
     def from_row(row: dict[str, Any]) -> Matchup:
@@ -269,6 +287,9 @@ class Matchup:
             crowd_hit=row["crowd_hit"],
             experts_pick=names.get(row["experts_pick"]) if row["experts_pick"] else None,
             experts_hit=row["experts_hit"],
+            learned_pick=names.get(row["learned_pick"]) if row["learned_pick"] else None,
+            learned_hit=row["learned_hit"],
+            model_override=followed_model(row),
             reason=reason,
             reason_kinds=kinds,
             baseline_margin=margin,
@@ -311,8 +332,9 @@ def build_report(db: Database, season: int) -> Report:
 def report_text(report: Report) -> str:
     lines = [
         f"Season {report.season} track record. On the matchups the AI answered: AI, baseline, consensus, "
-        "Reddit crowd (where it leaned), FantasyPros experts head to head (where fetched), and the AI's picks "
-        "against the baseline. On all matchups: baseline, consensus, crowd, experts."
+        "Reddit crowd (where it leaned), FantasyPros experts head to head (where fetched), learned model (where "
+        "one existed), and the AI's picks against the baseline. On all matchups: baseline, consensus, crowd, "
+        "experts, learned."
     ]
     for group in ("users", *GROUPS.values()):
         if group not in report.totals:
@@ -323,9 +345,10 @@ def report_text(report: Report) -> str:
         for label, s in zip(rows, summaries, strict=True):
             lines.append(
                 f"  {label:>8}: {s.ai_answered} AI-answered | AI {s.ai} | baseline {s.baseline} "
-                f"| consensus {s.consensus} | crowd {s.crowd} | experts {s.experts} | AI overrides {s.overrides} "
-                f"|| all {s.matchups}: baseline {s.baseline_all} | consensus {s.consensus_all} | crowd {s.crowd_all} "
-                f"| experts {s.experts_all}"
+                f"| consensus {s.consensus} | crowd {s.crowd} | experts {s.experts} | learned {s.learned} "
+                f"| AI overrides {s.overrides} || all {s.matchups}: baseline {s.baseline_all} "
+                f"| consensus {s.consensus_all} | crowd {s.crowd_all} | experts {s.experts_all} "
+                f"| learned {s.learned_all}"
             )
         total = report.totals[group]
         lines.append("  AI by confidence: " + ", ".join(f"{c} {total.by_confidence[c]}" for c in CONFIDENCES))
@@ -361,6 +384,8 @@ def main() -> None:
         print(f"Scored {scored} new recommendations.")
         if season is not None:
             print(report_text(build_report(db, season)))
+        if model := db.latest_model():
+            print(f"\nLearned model (trained {model['trained_at']}):\n{model['report']}")
 
 
 if __name__ == "__main__":

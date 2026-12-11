@@ -1,4 +1,4 @@
-"""Stage 1 ingest job: python -m startsit.ingest [--only stats|news|news-fetch] [--season 2026] [--db path-or-url]
+"""Stage 1 ingest job: python -m startsit.ingest [--only stats|news|news-fetch|history] [--season 2026] [--db ...]
 
 stats: re-ingests the whole season each run (a few thousand rows), so runs are idempotent
 and a missed cron run heals itself on the next one. Rankings are the exception: the source
@@ -17,6 +17,9 @@ a week, a few hours before the first Sunday kickoff, it asks the AI the weekly b
 matchups (startsit.benchmark). Every 6 hours it also reads the newest r/fantasyfootball "Who Do
 I Start" threads and extracts crowd votes (startsit.ingest.reddit, reddit_extract).
 
+history: builds the learned model's training matchups from past seasons (startsit.history; by
+hand, once) and retrains it. The daily refresh adds each finished week and retrains (startsit.learn).
+
 news-fetch: stores new RSS items only (no LLM), for frequent polling of feeds that only
 list their latest few items, by hand; the next news run extracts them.
 """
@@ -30,7 +33,7 @@ from datetime import UTC, date, datetime, time, timedelta
 
 import polars as pl
 
-from startsit import benchmark, evaluate
+from startsit import benchmark, evaluate, history, learn
 from startsit.db import TABLES, Database
 from startsit.evidence import current_week
 from startsit.features import compute_usage_features
@@ -153,6 +156,43 @@ def run_stats(db: Database, season: int) -> None:
     else:
         log.warning("FANTASYPROS_API_KEY not set; projections skipped")
     _optional("evaluation", lambda: run_evaluation(db))
+    _optional("learning", lambda: run_learning(db, raw, season))
+
+
+def run_history(db: Database, season: int, first_season: int = history.FIRST_SEASON) -> int:
+    """Build the training matchups of every past season not built yet (one nflverse download and
+    ~17 rankings snapshots each), then this season's finished weeks, then retrain."""
+    built = 0
+    player_ids = rankings._read_csv(rankings.PLAYER_IDS_URL)
+    for past in range(first_season, season):
+        if db.training_weeks(past):
+            continue
+        rows = history.build(past, _loader(nflverse.fetch(past), past), player_ids=player_ids)
+        built += db.upsert("training_matchups", rows)
+        log.info("history %s: %s matchups", past, len(rows))
+    return built + run_learning(db, nflverse.fetch(season), season, player_ids)
+
+
+def _loader(raw: nflverse.RawNflverse, season: int) -> Callable[[Database], object]:
+    """Fills a throwaway database with a season's nflverse data, for `history.build`."""
+    return lambda tmp: run(tmp, raw, season)
+
+
+def run_learning(db: Database, raw: nflverse.RawNflverse, season: int, player_ids: pl.DataFrame | None = None) -> int:
+    """Add this season's finished weeks not yet in the training matchups, then retrain the learned
+    model and decide whether it's in charge (`learn.relearn`)."""
+    built = 0
+    with Database(":memory:") as tmp:
+        run(tmp, raw, season)
+        missing = [w for w in history.finished_weeks(tmp, season) if w not in db.training_weeks(season)]
+    if missing:
+        rows = history.build(season, _loader(raw, season), missing, player_ids=player_ids)
+        built = db.upsert("training_matchups", rows)
+        log.info("history %s weeks %s: %s matchups", season, missing, built)
+    row = learn.relearn(db, season)
+    if row is not None:
+        log.info("%s", row["report"])
+    return built
 
 
 def run_evaluation(db: Database) -> int:
@@ -192,7 +232,10 @@ def run_benchmark(db: Database, season: int, now: datetime | None = None) -> int
     if not benchmark.due(db, season, week, now or datetime.now(UTC)):
         return 0
     llm = benchmark_llm(db)
-    return benchmark.run(db, llm, season, week, fantasypros=projections.FantasyProsClient.from_env()) if llm else 0
+    if llm is None:
+        return 0
+    client = projections.FantasyProsClient.from_env()
+    return benchmark.run(db, llm, season, week, fantasypros=client, model=learn.current_model(db))
 
 
 def run_backfill(db: Database, season: int, now: datetime | None = None) -> int:
@@ -240,7 +283,10 @@ def main() -> None:
         help="SQLite path or postgres:// URL (default: $DATABASE_URL, $STARTSIT_DB_PATH, or data/startsit.db)",
     )
     parser.add_argument(
-        "--only", choices=["stats", "news", "news-fetch"], default=None, help="run one part (default: stats + news)"
+        "--only",
+        choices=["stats", "news", "news-fetch", "history"],
+        default=None,
+        help="run one part (default: stats + news)",
     )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -253,6 +299,8 @@ def main() -> None:
     with Database(args.db) as db:
         if args.only in (None, "stats"):
             run_stats(db, args.season)
+        if args.only == "history":
+            run_history(db, args.season)
         if args.only == "news-fetch":
             run_news(db, news.fetch_all(), None, args.season, extract=False)
         if args.only == "news":

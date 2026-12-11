@@ -239,10 +239,10 @@ def test_report_compares_the_picks_on_the_matchups_the_ai_answered(week):
 
     text = evaluate.report_text(report)
     assert "users:\n    week 7: 2 AI-answered | AI 1/2 (50%) | baseline 0/2 (0%)" in text
-    assert "| crowd 1/1 (100%) | experts 0/1 (0%) | AI overrides" in text
+    assert "| crowd 1/1 (100%) | experts 0/1 (0%) | learned - | AI overrides" in text
     assert str(users.experts) == "0/1 (0%)" and str(users.experts_all) == "0/1 (0%)"  # only where fetched
     assert (
-        "  AI overrides by reason: definite fact 1/1 (100%), tie-break -, other -\n"
+        "  AI overrides by reason: definite fact 1/1 (100%), learned model -, tie-break -, other -\n"
         "  AI overrides of the baseline (reason type; actual points; evidence cited; reason):\n"
         "    week 7 ppr: right definite fact; Player A 20 over Player B 12; news, usage; "
         "Player B was ruled out [E2] (see E9, E1)."

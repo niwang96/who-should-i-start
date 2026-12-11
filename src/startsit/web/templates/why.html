@@ -33,7 +33,8 @@
     <p class="picks">
       {% if decision.source != "baseline" %}<span>AI: {{ verdict(outcome.pick_hit) }} {{ names[decision.pick] }}</span>{% endif %}
       <span>Expert consensus: {% if outcome.consensus_pick %}{{ verdict(outcome.consensus_hit) }} {{ names[outcome.consensus_pick] }}{% else %}<span class="muted">no pick</span>{% endif %}</span>
-      <span>Baseline: {{ verdict(outcome.baseline_hit) }} {{ names[decision.baseline_pick] }}</span>
+      <span>Baseline: {{ verdict(outcome.baseline_hit) }} {{ names[packet.baseline_pick] }}</span>
+      {% if packet.learned %}<span>Learned model: {{ verdict(outcome.learned_hit) }} {{ names[packet.learned.pick] }}</span>{% endif %}
     </p>
   </article>
   {% else %}

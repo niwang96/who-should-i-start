@@ -28,7 +28,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
 
-from startsit import baseline
+from startsit import baseline, learn
 from startsit.comparisons import backwards, head_to_head
 from startsit.db import Database, DecisionCacheRow, RecommendationRow, utc_iso
 from startsit.evidence import EASTERN, EvidencePacket, PlayerLookupError, packet_for_names
@@ -51,7 +51,7 @@ VISITOR_LIMITS = (
     VisitorLimit(6, timedelta(minutes=10), "10 minutes"),
     VisitorLimit(25, timedelta(days=1), "day"),
 )
-PROMPT_VERSION = 12  # bump when the prompt or schema changes, so cached answers aren't reused
+PROMPT_VERSION = 13  # bump when the prompt or schema changes, so cached answers aren't reused
 MAX_ATTEMPTS = 2
 # Confidence from the projection gap (points): at least HIGH_MARGIN is high, MEDIUM_MARGIN medium.
 # It's the baseline's confidence and the most the AI's answer can have (`cap_confidence`): through
@@ -90,6 +90,9 @@ Rules:
 - When the projections tie, the packet's first line says how the tie was broken (the better
   FantasyPros rank, or the experts head to head), and that player is the baseline pick. Only if it
   names no tie-break is the pick yours to make; then confidence is low.
+- When the packet's first line names a baseline pick from our learned model (a model trained on
+  past results that has beaten the expert projection), that is the baseline pick, and everything
+  below about the baseline applies to it.
 - The baseline is the expert consensus projection, which is usually right. Agree with it unless
   the evidence states a definite fact the projection hasn't caught up with: a player ruled out,
   inactive, activated, released or suspended, or a clear role change. A questionable or limited
@@ -157,7 +160,7 @@ class Decision:
     pick: str  # player id
     confidence: Confidence
     factors: list[Factor]
-    baseline_pick: str
+    baseline_pick: str  # the pick the AI started from: the expert projection's, or the learned model's when in charge
     baseline_disagreement: str = ""
     summary: str = ""  # a few sentences comparing the players, citing ids like [E2]; empty for the baseline
     source: Source = "llm"
@@ -203,7 +206,7 @@ def build_prompt(packet: EvidencePacket) -> str:
     keys = player_keys(packet)
     by_id = {v: k for k, v in keys.items()}
     roster = "\n".join(f"{by_id[p.player_id]} = {p.name} ({p.position}, {p.team or 'FA'})" for p in packet.players)
-    prompt = f"Players:\n{roster}\nBaseline pick: {by_id[packet.baseline_pick]}\n\nEvidence packet:\n{packet.to_text()}"
+    prompt = f"Players:\n{roster}\nBaseline pick: {by_id[packet.start_pick]}\n\nEvidence packet:\n{packet.to_text()}"
     if lines := head_to_head(packet):
         prompt += "\n\nHead to head (worked out by code):\n" + "\n".join(f"- {line}" for line in lines)
     return prompt
@@ -216,6 +219,7 @@ SUMMARY_MAX_CHARS = 900
 OVERRIDE_KINDS = {"availability", "injury", "news", "team"}
 # Shown as "the expert-consensus pick" to users, who don't know what the baseline is.
 FALLBACK_PICK = "so this is the expert-consensus pick"
+MODEL_FALLBACK_PICK = "so this is our learned model's pick"
 _DASH = re.compile(r"\s*[\u2014\u2013]\s*")
 
 
@@ -294,7 +298,7 @@ def validate(raw: Any, packet: EvidencePacket) -> tuple[Decision | None, list[st
     if not 2 <= len(raw_factors) <= 3:
         problems.append("give 2 or 3 factors")
     disagreement = plain(str(raw.get("baseline_disagreement", "")))
-    if pick is not None and pick != packet.baseline_pick and not packet.tie_open:
+    if pick is not None and pick != packet.start_pick and not packet.start_open:
         cited = set(_CITED_ID.findall(disagreement))
         if not disagreement:
             problems.append("the pick differs from the baseline pick, so baseline_disagreement must explain why")
@@ -325,8 +329,8 @@ def validate(raw: Any, packet: EvidencePacket) -> tuple[Decision | None, list[st
         pick=pick,
         confidence=cast(Confidence, confidence),
         factors=factors,
-        baseline_pick=packet.baseline_pick,
-        baseline_disagreement=disagreement if pick != packet.baseline_pick else "",
+        baseline_pick=packet.start_pick,
+        baseline_disagreement=disagreement if pick != packet.start_pick else "",
         summary=summary,
     ), []
 
@@ -334,6 +338,12 @@ def validate(raw: Any, packet: EvidencePacket) -> tuple[Decision | None, list[st
 def consensus_reason(packet: EvidencePacket) -> str:
     """The baseline's reason in plain words, for the fallback answer users see."""
     scoring = packet.question.label
+    if packet.learned is not None and packet.model_in_charge:
+        other = next(n for pid, n in packet.names.items() if pid != packet.learned.pick)
+        return (
+            f"Our model, trained on past results, gives {packet.names[packet.learned.pick]} a "
+            f"{packet.learned.probability:.0%} chance to outscore {other} in {scoring} scoring."
+        )
     if packet.baseline_margin == 0:
         even = f"The expert consensus projects them even in {scoring} scoring"
         return f"{even}, and {packet.baseline_tiebreak}." if packet.baseline_tiebreak else f"{even}."
@@ -343,15 +353,15 @@ def consensus_reason(packet: EvidencePacket) -> str:
 
 def baseline_decision(packet: EvidencePacket, note: str) -> Decision:
     """The code baseline as a decision, used when the LLM is unavailable or its answer fails checks."""
-    winner = packet.player(packet.baseline_pick)
+    winner = packet.player(packet.start_pick)
     ids = [i.id for i in winner.items if i.kind in ("consensus", "projection")] or [i.id for i in winner.items[:1]]
-    confidence = margin_confidence(packet.baseline_margin)
+    confidence = start_confidence(packet)
     factors = [Factor(consensus_reason(packet), ids)] if ids else []
     return Decision(
         pick=winner.player_id,
         confidence=confidence,
         factors=factors,
-        baseline_pick=packet.baseline_pick,
+        baseline_pick=packet.start_pick,
         source="baseline",
         note=note,
     )
@@ -366,6 +376,14 @@ def margin_confidence(margin: float) -> Confidence:
     return "high" if margin >= HIGH_MARGIN else "medium" if margin >= MEDIUM_MARGIN else "low"
 
 
+def start_confidence(packet: EvidencePacket) -> Confidence:
+    """The starting pick's confidence: from the learned model's chance when it's in charge, else
+    from the projection gap."""
+    if packet.learned is not None and packet.model_in_charge:
+        return cast(Confidence, packet.learned.confidence)
+    return margin_confidence(packet.baseline_margin)
+
+
 def _lower(a: Confidence, b: Confidence) -> Confidence:
     return max(a, b, key=CONFIDENCES.index)
 
@@ -373,15 +391,16 @@ def _lower(a: Confidence, b: Confidence) -> Confidence:
 def cap_confidence(decision: Decision, packet: EvidencePacket) -> Decision:
     """The decision's confidence, capped in code, because the model's own rating didn't track results.
 
-    - At most what the projection gap supports (`margin_confidence`) for the baseline's pick.
+    - At most what the projection gap supports (`margin_confidence`) for the baseline's pick (with
+      the learned model in charge, what its chance supports: `start_confidence`).
     - At most medium for a pick against the baseline (the projection says otherwise), and low
       for either side of a tie code couldn't break.
     - Never high for a pick listed questionable or doubtful (injury report or news), with a note.
     """
     if decision.pick == decision.baseline_pick:
-        allowed = margin_confidence(packet.baseline_margin)
+        allowed = start_confidence(packet)
     else:
-        allowed = "low" if packet.tie_open else "medium"
+        allowed = "low" if packet.start_open else "medium"
     confidence = _lower(decision.confidence, allowed)
     picked = packet.player(decision.pick)
     note = decision.note
@@ -419,6 +438,8 @@ def decide(db: Database, packet: EvidencePacket, llm: BudgetedLLM | None, deadli
     started = time.monotonic()
 
     def fallback(reason: Fallback, note: str) -> Decision:
+        if packet.model_in_charge:
+            note = note.replace(FALLBACK_PICK, MODEL_FALLBACK_PICK)
         decision = replace(baseline_decision(packet, note), fallback=reason)
         return cap_confidence(with_citations(decision, packet), packet)
 
@@ -486,7 +507,7 @@ def record_recommendation(
         scoring=q.scoring,
         player_ids=json.dumps([p.player_id for p in packet.players]),
         pick=decision.pick,
-        baseline_pick=decision.baseline_pick,
+        baseline_pick=packet.baseline_pick,  # the expert projection's, whoever the AI started from
         confidence=decision.confidence,
         source=decision.source,
         model=decision.model,
@@ -496,6 +517,7 @@ def record_recommendation(
         visitor=visitor,
         crowd_pick=packet.crowd_pick,
         experts_pick=packet.experts_pick,
+        learned_pick=packet.learned.pick if packet.learned else None,
     )
     db.upsert("recommendations", [row])
     return row["rec_id"]
@@ -504,7 +526,8 @@ def record_recommendation(
 def packet_from_args(parser: argparse.ArgumentParser, db: Database, args: argparse.Namespace) -> EvidencePacket:
     """The packet for the parsed arguments; exits with the message on a bad question."""
     try:
-        return packet_for_names(db, args.players, cast(Scoring, args.scoring), args.season, args.week)
+        names, scoring = args.players, cast(Scoring, args.scoring)
+        return packet_for_names(db, names, scoring, args.season, args.week, model=learn.current_model(db))
     except (PlayerLookupError, ValueError) as e:
         parser.exit(1, f"error: {e}\n")
 

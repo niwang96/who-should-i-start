@@ -22,7 +22,7 @@ on:
       only:
         description: "Which part to run"
         type: choice
-        options: [all, stats, news, news-fetch]
+        options: [all, stats, news, news-fetch, history]
         default: all
       season:
         description: "Season to ingest (default: current)"
@@ -40,7 +40,8 @@ jobs:
     runs-on: ubuntu-latest
     # A benchmark set (live or backfill) adds ~8-13 minutes: 30+ AI calls, 15 s apart; an interrupted
     # set resumes on the next run. A Reddit fetch (every 6 hours) adds ~5 minutes: 6 requests a minute apart.
-    timeout-minutes: 40
+    # A history run (by hand, once) builds five past seasons of training matchups.
+    timeout-minutes: ${{ inputs.only == 'history' && 120 || 40 }}
     env:
       # Supabase when the secret is set; otherwise a fresh SQLite file uploaded as an artifact.
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -86,6 +87,8 @@ jobs:
                   print("\n## Track record\n\n```")
                   print(report_text(build_report(db, season)))
                   print("```")
+              if model := db.latest_model():
+                  print(f"\n## Learned model (trained {model['trained_at']})\n\n```\n{model['report']}\n```")
           PY
       # Without Supabase, keep the SQLite file as an artifact. Each run is a full-season
       # refresh, but rankings history only accumulates in a persistent database.

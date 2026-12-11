@@ -21,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, NamedTuple, cast
 from zoneinfo import ZoneInfo
 
-from startsit import baseline, experts
+from startsit import baseline, experts, learn
 from startsit.db import (
     CrowdVoteRow,
     Database,
@@ -206,6 +206,7 @@ class PlayerEvidence:
     experts_total: int | None = None  # experts who ranked both
     ecr: float | None = None  # FantasyPros average expert rank within the position (None: unranked)
     pos_rank: str | None = None  # e.g. "WR24"
+    features: dict[str, float | None] = field(default_factory=dict)  # the learned model's inputs
 
     @property
     def crowd_net(self) -> int:
@@ -213,6 +214,21 @@ class PlayerEvidence:
 
     def items_of(self, kind: EvidenceKind) -> list[EvidenceItem]:
         return [i for i in self.items if i.kind == kind]
+
+
+@dataclass(frozen=True)
+class Learned:
+    """The learned model's pick (`startsit.learn`) for a two-player question."""
+
+    pick: str
+    probability: float  # that the pick outscores the other player
+    promoted: bool  # the AI's starting pick; otherwise stored and scored only (shadow mode)
+    trained_on: int  # past matchups
+    record: str = ""  # its walk-forward record against the experts
+
+    @property
+    def confidence(self) -> str:
+        return learn.confidence(self.probability)
 
 
 @dataclass
@@ -225,6 +241,22 @@ class EvidencePacket:
     # head), e.g. "Jaylen Waddle has the better FantasyPros rank (WR24 vs WR27)"; None: no tie, or
     # nothing to break it with (then the AI may pick either).
     baseline_tiebreak: str | None = None
+    learned: Learned | None = None
+
+    @property
+    def model_in_charge(self) -> bool:
+        """Whether the learned pick, not the expert projection, is the AI's starting pick."""
+        return self.learned is not None and self.learned.promoted
+
+    @property
+    def start_pick(self) -> str:
+        """The pick the AI starts from and needs a definite fact to go against."""
+        return self.learned.pick if self.learned is not None and self.learned.promoted else self.baseline_pick
+
+    @property
+    def start_open(self) -> bool:
+        """Whether either pick is fine: a projection tie nothing breaks (the model, when in charge, always leans)."""
+        return False if self.model_in_charge else self.tie_open
 
     @property
     def tie_open(self) -> bool:
@@ -277,8 +309,16 @@ class EvidencePacket:
             verdict = f"{prefix} has {tied} tied at {leaders[0].points:.1f} pts"
             if self.baseline_tiebreak:
                 verdict += f"; tie broken for {names[self.baseline_pick]}: {self.baseline_tiebreak}"
-            return verdict
-        return f"{prefix} favors {names[self.baseline_pick]} by {self.baseline_margin:.1f} pts"
+        else:
+            verdict = f"{prefix} favors {names[self.baseline_pick]} by {self.baseline_margin:.1f} pts"
+        if self.learned is not None and self.learned.promoted:
+            other = next(n for pid, n in names.items() if pid != self.learned.pick)
+            verdict += (
+                f". Baseline pick from our learned model (trained on past results; it has beaten the expert "
+                f"projection in testing): {names[self.learned.pick]}, a {self.learned.probability:.0%} chance "
+                f"to outscore {other}"
+            )
+        return verdict
 
     def to_json(self) -> str:
         """The whole packet (question, scores, evidence items with ids and links), for the record."""
@@ -306,11 +346,15 @@ class EvidencePacket:
                 experts_total=p.get("experts_total"),
                 ecr=p.get("ecr"),
                 pos_rank=p.get("pos_rank"),
+                features=p.get("features") or {},
             )
             for p in data["players"]
         ]
         question = Question(q["season"], q["week"], q["scoring"], datetime.fromisoformat(q["as_of"]))
-        return cls(question, players, data["baseline_pick"], data["baseline_margin"], data.get("baseline_tiebreak"))
+        learned = Learned(**data["learned"]) if data.get("learned") else None
+        return cls(
+            question, players, data["baseline_pick"], data["baseline_margin"], data.get("baseline_tiebreak"), learned
+        )
 
     def to_text(self) -> str:
         q = self.question
@@ -862,8 +906,12 @@ def build_packet(
     season: int,
     week: int,
     as_of: datetime | None = None,
+    model: learn.Model | None = None,
 ) -> EvidencePacket:
-    """The packet for a question; `as_of` (default now) cuts off news, so past packets can be rebuilt."""
+    """The packet for a question; `as_of` (default now) cuts off news, so past packets can be rebuilt.
+
+    With a learned `model` (`learn.current_model`), the packet carries its pick (`Learned`).
+    """
     if scoring not in SCORINGS:
         raise ValueError(f"scoring must be one of {SCORINGS}")
     if len(set(player_ids)) < 2 or len(set(player_ids)) != len(player_ids):
@@ -890,6 +938,7 @@ def build_packet(
             ecr=ctx.ranking["ecr"] if ctx.ranking else None,
             pos_rank=ctx.ranking["pos_rank"] if ctx.ranking else None,
         )
+        pe.features = player_features(ctx, pe.score, scoring)
         for build in ITEM_BUILDERS:
             for fact in build(ctx, q):
                 n += 1
@@ -902,7 +951,35 @@ def build_packet(
     tiebreak = None
     if margin == 0 and (broken := break_tie(players)):
         winner, tiebreak = broken
-    return EvidencePacket(q, players, winner, margin, tiebreak)
+    return EvidencePacket(q, players, winner, margin, tiebreak, learned_for(players, model))
+
+
+def player_features(ctx: PlayerContext, score: baseline.BaselineScore, scoring: Scoring) -> dict[str, float | None]:
+    """The learned model's inputs for one player (`learn.FEATURES`); None where unknown.
+
+    The same function builds past seasons' training matchups (`startsit.history`), so the model
+    sees exactly what it was trained on.
+    """
+    status = ctx.baseline_input.game_status
+    usage = ctx.usage[column("xfp", scoring, "_l3")] if ctx.usage else None  # type: ignore[literal-required]
+    return {
+        "projection": score.points,
+        "rank": -ctx.ranking["ecr"] if ctx.ranking and ctx.ranking["ecr"] is not None else None,
+        "usage": usage,
+        "implied": implied_points(ctx.game, ctx.team) if ctx.game and ctx.team else None,
+        "questionable": float(status == "questionable"),
+        "doubtful": float(status == "doubtful"),
+    }
+
+
+def learned_for(players: list[PlayerEvidence], model: learn.Model | None) -> Learned | None:
+    """The learned pick between two players, when a model is given."""
+    if model is None:
+        return None
+    prediction = learn.predict(model, [(p.player_id, p.position, p.features) for p in players])
+    if prediction is None:
+        return None
+    return Learned(prediction.pick, round(prediction.probability, 3), model.promoted, model.trained_on, model.record)
 
 
 def break_tie(players: list[PlayerEvidence]) -> tuple[str, str] | None:
@@ -978,6 +1055,7 @@ def packet_for_names(
     week: int | None = None,
     matcher: PlayerMatcher | None = None,
     as_of: datetime | None = None,
+    model: learn.Model | None = None,
 ) -> EvidencePacket:
     """Resolve player names (optionally "Name (TEAM)") and default season/week, then build the packet."""
     season = season or db.latest_season()
@@ -986,4 +1064,4 @@ def packet_for_names(
     week = week or current_week(db, season)
     matcher = matcher or PlayerMatcher(db.all_players())
     ids = [find_player(db, *parse_player_arg(name), matcher=matcher)["player_id"] for name in names]
-    return build_packet(db, ids, scoring, season, week, as_of)
+    return build_packet(db, ids, scoring, season, week, as_of, model)
