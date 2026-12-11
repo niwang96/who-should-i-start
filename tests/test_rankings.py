@@ -108,3 +108,11 @@ def test_run_rankings_warns_about_a_stale_scrape(db, caplog):
     assert "days old" not in caplog.text
     run_rankings(db, raw([rank_row("19222", "DeVonta Smith")]), GAMES, 2026, today=date(2026, 10, 30))
     assert "rankings scrape is 7 days old" in caplog.text
+
+
+def test_opponent_inference_needs_team_and_opponent_columns_and_a_matching_game():
+    games = pl.DataFrame(dict(season=[2026, 2026], week=[1, 2], home_team=["PHI", "LA"], away_team=["DAL", "PHI"]))
+    skill = pl.DataFrame(dict(team=["PHI", "LAR"], player_opponent=["at LAR", "vs. PHI"]))
+    assert rankings.infer_week_by_opponent(skill, games) == 2  # FantasyPros' LAR is nflverse's LA
+    assert rankings.infer_week_by_opponent(skill.drop("player_opponent"), games) is None
+    assert rankings.infer_week_by_opponent(pl.DataFrame(dict(team=["NYJ"], player_opponent=["@ MIA"])), games) is None

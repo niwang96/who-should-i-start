@@ -22,7 +22,7 @@ import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
 
-from startsit import experts
+from startsit import experts, learn
 from startsit.db import Database, GameRow, RankingRow, utc_day, utc_iso, utc_now
 from startsit.decide import decide, record_recommendation
 from startsit.evaluate import BACKFILL, BENCHMARK
@@ -208,7 +208,10 @@ def matchups(db: Database, season: int, week: int, now: datetime) -> list[Matchu
         by_position[position] = [r for r in rows if str(r["player_id"]) in playing]
         ids = [pid for r in rows[WINDOW_START[position] - 1 :] if (pid := str(r["player_id"])) in playing]
         pairs += list(zip(ids[0::2], ids[1::2], strict=False))[:count]
-    pairs += news_matchups(db, by_position, season, week, now, taken=pairs)
+    news = news_matchups(db, by_position, season, week, now, taken=pairs)
+    if news:
+        log.info("week %s: %s news pairs", week, len(news))
+    pairs += news
     out: list[Matchup] = []
     for n, (a, b) in enumerate(pairs):
         # Alternate who's listed first, so a bias toward the first player can't look like skill.
@@ -227,6 +230,7 @@ def run(
     clock: Callable[[], datetime] = utc_now,
     sleep: Callable[[float], None] = time.sleep,
     fantasypros: FantasyProsClient | None = None,
+    model: learn.Model | None = None,
 ) -> int:
     """Ask the AI the week's benchmark matchups and log the answers; returns how many were logged.
 
@@ -235,7 +239,9 @@ def run(
     Questions already logged for the week are skipped, so an interrupted set resumes. The set is
     marked complete only if every matchup was asked; it stops early (and logs nothing for the
     matchup) when the budget is spent or the AI doesn't answer. With a `fantasypros` client, each
-    matchup's expert split is fetched first when the daily cap allows (`startsit.experts`).
+    matchup's expert split is fetched first when the daily cap allows (`startsit.experts`). The
+    learned `model` is used for the live set only: it was trained on past weeks' results, so for a
+    backfilled week it would have seen the answers.
     """
     asked_at = as_of or clock()
     already = asked(db, season, week)
@@ -254,7 +260,7 @@ def run(
         # The live set's question is asked now, after its split was fetched (a time fixed at the
         # start of the run would hide every split fetched since, as no-peeking data).
         question_at = as_of or clock()
-        packet = build_packet(db, [a, b], scoring, season, week, as_of=question_at)
+        packet = build_packet(db, [a, b], scoring, season, week, as_of=question_at, model=None if as_of else model)
         decision = decide(db, packet, llm)
         pause = CALL_SPACING * max(0, before - llm.remaining(clock()))
         if decision.fallback in NOT_ANSWERED:

@@ -302,6 +302,38 @@ class RecommendationRow(TypedDict):
     visitor: str | None  # salted hash of the IP; None outside the web app
     crowd_pick: str | None  # the Reddit crowd's lean (EvidencePacket.crowd_pick); None if it has none
     experts_pick: str | None  # most FantasyPros experts' pick head to head (EvidencePacket.experts_pick)
+    learned_pick: str | None  # the learned model's pick (EvidencePacket.learned), in charge or in shadow mode
+
+
+class TrainingRow(TypedDict):
+    """A past matchup for the learned model (`startsit.history`, `startsit.learn.Matchup`): neighbors
+    in the expert ranks as of that week's Sunday morning, each player's model inputs then, and the
+    points they scored."""
+
+    season: int
+    week: int
+    scoring: str
+    player_a: str
+    player_b: str
+    same_position: int  # 1/0
+    features_json: str  # {"a": {feature: value}, "b": {...}} (learn.FEATURES)
+    points_a: float
+    points_b: float
+    baseline_pick: str  # the expert projection's pick
+    consensus_pick: str | None  # the better expert rank (same position), else None
+    built_at: str  # ISO 8601, UTC
+
+
+class ModelRow(TypedDict):
+    """A trained learned model (`startsit.learn.Model`); the newest is the one in use."""
+
+    model_id: str  # trained_at, which orders them
+    trained_at: str  # ISO 8601, UTC
+    season: int
+    through_week: int  # the latest week of `season` in its training matchups (0: none yet)
+    model_json: str
+    promoted: int  # 1: the AI's starting pick; 0: shadow mode
+    report: str  # the walk-forward record and why it's promoted or not
 
 
 class ExpertSplitRow(TypedDict):
@@ -331,6 +363,7 @@ class EvaluationRow(TypedDict):
     consensus_hit: int | None
     crowd_hit: int | None  # None when the crowd had no pick (or a tie)
     experts_hit: int | None  # None without an expert split (or a tie)
+    learned_hit: int | None  # None without a learned pick (or a tie)
 
 
 # Postgres REAL is single precision, so floats are DOUBLE PRECISION (same meaning in SQLite).
@@ -400,6 +433,8 @@ TABLES: dict[str, Table] = {
         Table("recommendations", RecommendationRow, ("rec_id",)),
         Table("evaluations", EvaluationRow, ("rec_id",)),
         Table("expert_splits", ExpertSplitRow, ("season", "week", "pair", "fetched_day")),
+        Table("training_matchups", TrainingRow, ("season", "week", "scoring", "player_a", "player_b")),
+        Table("models", ModelRow, ("model_id",)),
     )
 }
 
@@ -915,6 +950,21 @@ class Database:
             (*sources, season, week),
         )
 
+    def training_matchups(self) -> list[TrainingRow]:
+        """Every training matchup for the learned model, oldest first."""
+        return cast(
+            "list[TrainingRow]",
+            self.query("SELECT * FROM training_matchups ORDER BY season, week, scoring, player_a, player_b"),
+        )
+
+    def training_weeks(self, season: int) -> set[int]:
+        """The weeks of `season` that have training matchups."""
+        rows = self.query("SELECT DISTINCT week FROM training_matchups WHERE season = ?", (season,))
+        return {int(r["week"]) for r in rows}
+
+    def latest_model(self) -> ModelRow | None:
+        return cast("ModelRow | None", self._one("SELECT * FROM models ORDER BY model_id DESC LIMIT 1", ()))
+
     def cached_decision(self, cache_key: str) -> DecisionCacheRow | None:
         return cast(
             "DecisionCacheRow | None", self._one("SELECT * FROM decision_cache WHERE cache_key = ?", (cache_key,))
@@ -951,7 +1001,7 @@ class Database:
         """Every scored recommendation of the season: the evaluation joined with what was shown."""
         return self.query(
             "SELECT e.*, r.scoring, r.pick, r.baseline_pick, r.confidence, r.source, r.visitor, r.packet_json, "
-            "r.crowd_pick, r.experts_pick, r.decision_json "
+            "r.crowd_pick, r.experts_pick, r.learned_pick, r.decision_json "
             "FROM evaluations e JOIN recommendations r ON r.rec_id = e.rec_id "
             "WHERE e.season = ? ORDER BY e.week, r.created_at",
             (season,),
